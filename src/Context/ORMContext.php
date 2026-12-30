@@ -4,15 +4,14 @@ declare(strict_types=1);
 
 namespace BehatOrmContext\Context;
 
+use BackedEnum;
 use Behat\Behat\Context\Context;
 use Behat\Gherkin\Node\PyStringNode;
-use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\ORM\NonUniqueResultException;
 use Doctrine\ORM\NoResultException;
 use Doctrine\ORM\QueryBuilder;
-use JsonException;
 use RuntimeException;
 
 final class ORMContext implements Context
@@ -89,6 +88,7 @@ final class ORMContext implements Context
             ->from($entityClass, 'e')
             ->select('count(e)');
 
+        $expectedJson = [];
         if (null !== $params) {
             $metadata = $this->manager->getClassMetadata($entityClass);
             $paramIndex = 0;
@@ -100,8 +100,8 @@ final class ORMContext implements Context
                 if ($columnValue === null) {
                     $query->andWhere(sprintf('e.%s IS NULL', $columnName));
                 } elseif (!$isEmbeddedPath && $this->isJsonField($metadata, $columnName)) {
-                    // Handle JSON fields with proper DQL (skip for embedded paths)
-                    $this->addJsonFieldCondition($query, $columnName, $columnValue);
+                    // Databases store and print JSON differently, so it is compared decoded, in PHP
+                    $expectedJson[$columnName] = $this->normalizeJsonValue($columnValue);
                 } else {
                     $query->andWhere(sprintf('e.%s = :%s', $columnName, $paramName))
                         ->setParameter($paramName, $columnValue);
@@ -109,8 +109,9 @@ final class ORMContext implements Context
             }
         }
 
-        $realCount = $query->getQuery()
-            ->getSingleScalarResult();
+        $realCount = $expectedJson === []
+            ? $query->getQuery()->getSingleScalarResult()
+            : $this->countRowsWithJson($query, $expectedJson);
 
         if ($count !== $realCount) {
             throw new RuntimeException(
@@ -169,90 +170,42 @@ final class ORMContext implements Context
     }
 
     /**
-     * Add JSON field condition using DQL-compatible functions
-     * Uses CONCAT for PostgreSQL to convert JSON to string for comparison
-     *
-     * @param mixed $expectedValue
+     * @param array<string, mixed> $expectedJson
      */
-    private function addJsonFieldCondition(QueryBuilder $query, string $fieldName, $expectedValue): void
+    private function countRowsWithJson(QueryBuilder $query, array $expectedJson): int
     {
-        /** @var AbstractPlatform $platform */
-        $platform = $this->manager->getConnection()->getDatabasePlatform();
+        $query->select(...array_map(static fn (string $field): string => 'e.' . $field, array_keys($expectedJson)));
 
-        // Normalize JSON value - ensure consistent encoding
-        $expectedJson = $this->normalizeJsonValue($expectedValue);
-        $paramName = $fieldName . '_json';
-
-        if ($this->isPostgreSqlPlatform($platform)) {
-            // PostgreSQL: Use CONCAT to convert JSON to string for comparison
-            // CONCAT('', field) effectively casts JSON to text in a DQL-compatible way
-            $query->andWhere(sprintf('CONCAT(\'\', e.%s) = :%s', $fieldName, $paramName))
-                ->setParameter($paramName, $expectedJson);
-        } elseif ($this->isMySqlFamilyPlatform($platform)) {
-            // MySQL: Use JSON_UNQUOTE to extract JSON as string
-            $query->andWhere(sprintf('JSON_UNQUOTE(e.%s) = :%s', $fieldName, $paramName))
-                ->setParameter($paramName, $expectedJson);
-        } else {
-            // Fallback for other databases (SQLite, etc.)
-            $query->andWhere(sprintf('e.%s = :%s', $fieldName, $paramName))
-                ->setParameter($paramName, $expectedJson);
+        $count = 0;
+        foreach ($query->getQuery()->getArrayResult() as $row) {
+            foreach ($expectedJson as $field => $expected) {
+                if ($this->normalizeJsonValue($row[$field], false) !== $expected) {
+                    continue 2;
+                }
+            }
+            $count++;
         }
+
+        return $count;
     }
 
-    private function isPostgreSqlPlatform(AbstractPlatform $platform): bool
+    private function normalizeJsonValue(mixed $value, bool $decodeStrings = true): mixed
     {
-        foreach (
-            [
-                'Doctrine\\DBAL\\Platforms\\PostgreSQLPlatform',
-                'Doctrine\\DBAL\\Platforms\\PostgreSqlPlatform',
-            ] as $class
-        ) {
-            if (\class_exists($class) && $platform instanceof $class) {
-                return true;
+        if ($decodeStrings && is_string($value)) {
+            $value = json_decode($value, true) ?? $value;
+        }
+
+        if ($value instanceof BackedEnum) {
+            return $value->value;
+        }
+
+        if (is_array($value)) {
+            $value = array_map(fn (mixed $item): mixed => $this->normalizeJsonValue($item, false), $value);
+            if (!array_is_list($value)) {
+                ksort($value);
             }
         }
 
-        return false;
-    }
-
-    private function isMySqlFamilyPlatform(AbstractPlatform $platform): bool
-    {
-        foreach (
-            [
-                'Doctrine\\DBAL\\Platforms\\AbstractMySQLPlatform',
-                'Doctrine\\DBAL\\Platforms\\MySQLPlatform',
-                'Doctrine\\DBAL\\Platforms\\MySqlPlatform',
-                'Doctrine\\DBAL\\Platforms\\MariaDBPlatform',
-            ] as $class
-        ) {
-            if (\class_exists($class) && $platform instanceof $class) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Normalize JSON value to ensure consistent comparison
-     * This handles arrays, objects, and already-encoded JSON strings
-     *
-     * @param mixed $value
-     */
-    private function normalizeJsonValue($value): string
-    {
-        if (is_string($value)) {
-            // If it's already a JSON string, decode and re-encode for normalization
-            try {
-                $decoded = json_decode($value, true, 512, JSON_THROW_ON_ERROR);
-                return json_encode($decoded, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
-            } catch (JsonException $e) {
-                // If it's not valid JSON, treat as regular string
-                return json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
-            }
-        }
-
-        // For arrays/objects, encode with consistent flags
-        return json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        return $value;
     }
 }
